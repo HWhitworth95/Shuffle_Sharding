@@ -1,0 +1,177 @@
+import itertools
+import gymnasium as gym
+import networkx as nx
+import numpy as np
+from gymnasium import spaces
+
+
+def edge_key(u, v):
+    """Undirected edge key so (a, b) and (b, a) are the same link."""
+    return (u, v) if u <= v else (v, u)
+
+
+def build_constellation(planes, sats_per_plane, t, capacity):
+    """+Grid constellation at time step t.
+
+    A satellite's position in its orbit advances by one slot per step.
+    Slots near the poles (positions 0 and S/2) lose their inter-plane links,
+    which is a crude but standard way to model polar seams.
+    """
+    S = sats_per_plane
+    G = nx.Graph()
+    for p in range(planes):
+        for s in range(S):
+            G.add_node((p, s))
+
+    for p in range(planes):
+        for s in range(S):
+            # Intra-plane ring: always up.
+            G.add_edge((p, s), (p, (s + 1) % S), capacity=capacity)
+
+            # Inter-plane link to the next plane (no wrap = counter-rotating seam).
+            orbit_pos = (s + t) % S
+            near_pole = orbit_pos % (S // 2) == 0
+            if p < planes - 1 and not near_pole:
+                G.add_edge((p, s), (p + 1, s), capacity=capacity)
+    return G
+
+
+class ShuffleShardRoutingEnv(gym.Env):
+    metadata = {"render_modes": []}
+
+    def __init__(self, planes=6, sats_per_plane=8, n_flows=12, pool_k=6,
+                 shard_k=2, attack_budget=4, capacity=3.0,
+                 reshuffle_cost=0.05, max_steps=100):
+        super().__init__()
+        self.planes, self.S = planes, sats_per_plane
+        self.n_flows, self.pool_k, self.shard_k = n_flows, pool_k, shard_k
+        self.attack_budget, self.capacity = attack_budget, capacity
+        self.reshuffle_cost, self.max_steps = reshuffle_cost, max_steps
+
+        self.action_space = spaces.MultiBinary(n_flows)
+        self.observation_space = spaces.Box(0.0, 1.0, (n_flows * 4,), np.float32)
+
+
+    def _draw_shard(self, src, dst):
+        """Pick `shard_k` random paths from the k-shortest pool on the *current* graph."""
+        pool = list(itertools.islice(nx.shortest_simple_paths(self.G, src, dst), self.pool_k))
+        idx = self.np_random.choice(len(pool), size=min(self.shard_k, len(pool)), replace=False)
+        # Store each path as a list of undirected edge keys.
+        return [[edge_key(u, v) for u, v in zip(pool[i], pool[i][1:])] for i in idx]
+
+    def _attack(self):
+        """Adaptive attacker: flood the most loaded links seen last step."""
+        edges = [edge_key(u, v) for u, v in self.G.edges]
+        if not self.last_load:  # nothing observed yet -> random guess
+            pick = self.np_random.choice(len(edges), self.attack_budget, replace=False)
+            return {edges[i] for i in pick}
+        # Small random tie-break so the attacker isn't perfectly deterministic.
+        score = {e: self.last_load.get(e, 0.0) + 1e-3 * self.np_random.random() for e in edges}
+        return set(sorted(score, key=score.get, reverse=True)[: self.attack_budget])
+
+    def _evaluate(self):
+        """Route all flows, return per-flow stats and the link load map."""
+        live = {edge_key(u, v) for u, v in self.G.edges}
+
+        # 1) Offered load per link (each path carries 1/k of a unit flow).
+        load = {}
+        for shard in self.shards:
+            share = 1.0 / len(shard)
+            for path in shard:
+                if all(e in live for e in path):
+                    for e in path:
+                        load[e] = load.get(e, 0.0) + share
+
+
+
+        stats = np.zeros((self.n_flows, 3), np.float32)
+        for i, shard in enumerate(self.shards):
+            share = 1.0 / len(shard)
+            broken = flooded = 0
+            delivered = 0.0
+            for path in shard:
+                if not all(e in live for e in path):
+                    broken += 1
+                elif any(e in self.flooded for e in path):
+                    flooded += 1
+                else:
+                    congestion = min(min(1.0, self.capacity / load[e]) for e in path)
+                    delivered += share * congestion
+            stats[i] = [broken / len(shard), flooded / len(shard), delivered]
+        return stats, load
+
+    def _obs(self):
+        age = np.minimum(self.age / 10.0, 1.0)[:, None]
+        return np.hstack([self.stats, age]).astype(np.float32).ravel()
+
+
+    def reset(self, seed=None, options=None):
+        super().reset(seed=seed)
+        self.t = 0
+        self.G = build_constellation(self.planes, self.S, self.t, self.capacity)
+        nodes = list(self.G.nodes)
+
+        # Random src/dst pairs (distinct satellites).
+        self.flows = []
+        for _ in range(self.n_flows):
+            a, b = self.np_random.choice(len(nodes), 2, replace=False)
+            self.flows.append((nodes[a], nodes[b]))
+
+        self.shards = [self._draw_shard(s, d) for s, d in self.flows]
+        self.age = np.zeros(self.n_flows)
+        self.flooded, self.last_load = set(), {}
+        self.stats, self.last_load = self._evaluate()
+        return self._obs(), {}
+
+    def step(self, action):
+        self.t += 1
+        self.G = build_constellation(self.planes, self.S, self.t, self.capacity)
+
+        # Defender moves first (moving-target defence), then the attacker strikes.
+        action = np.asarray(action, dtype=bool)
+        for i in np.flatnonzero(action):
+            self.shards[i] = self._draw_shard(*self.flows[i])
+        self.age = np.where(action, 0, self.age + 1)
+
+        self.flooded = self._attack()
+        self.stats, self.last_load = self._evaluate()
+
+        delivered = float(self.stats[:, 2].mean())
+        reward = delivered - self.reshuffle_cost * action.mean()
+        truncated = self.t >= self.max_steps
+        info = {"delivered": delivered, "reshuffles": int(action.sum())}
+        return self._obs(), reward, False, truncated, info
+
+
+
+def run(env, policy, episodes=5):
+    totals, deliv = [], []
+    for ep in range(episodes):
+        obs, _ = env.reset(seed=ep)
+        done, ret, d = False, 0.0, []
+        while not done:
+            obs, r, term, trunc, info = env.step(policy(obs, env))
+            ret += r
+            d.append(info["delivered"])
+            done = term or trunc
+        totals.append(ret)
+        deliv.append(np.mean(d))
+    return np.mean(totals), np.mean(deliv)
+
+
+if __name__ == "__main__":
+    from gymnasium.utils.env_checker import check_env
+
+    env = ShuffleShardRoutingEnv()
+    check_env(env, skip_render_check=True)
+
+    policies = {
+        "static (never reshuffle)": lambda o, e: np.zeros(e.n_flows, int),
+        "random 20%":               lambda o, e: (e.np_random.random(e.n_flows) < 0.2).astype(int),
+        "always reshuffle":         lambda o, e: np.ones(e.n_flows, int),
+        # Reactive: reshuffle any flow that lost traffic last step.
+        "reactive heuristic":       lambda o, e: (o.reshape(-1, 4)[:, 2] < 0.99).astype(int),
+    }
+    for name, pol in policies.items():
+        ret, d = run(env, pol)
+        print(f"{name:26s} return={ret:7.2f}  mean delivered={d:.3f}")
