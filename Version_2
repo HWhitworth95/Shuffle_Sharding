@@ -1,0 +1,174 @@
+import gymnasium as gym
+import networkx as nx
+import numpy as np
+from gymnasium import spaces
+
+from shuffle_shard_env import build_constellation  # the basic simulator
+
+
+class ShuffleShardEnv(gym.Env):
+    metadata = {"render_modes": []}
+
+    def __init__(self, planes=6, sats_per_plane=8, n_relays=12, shard_k=3,
+                 n_flows=16, attack_budget=3, max_overlap=1, mode="shuffle",
+                 reshuffle_cost=0.3, max_steps=100):
+        super().__init__()
+        assert mode in ("shuffle", "fixed")
+        assert n_relays % shard_k == 0, "fixed mode needs n_relays divisible by shard_k"
+        self.planes, self.S = planes, sats_per_plane
+        self.N, self.k, self.n_flows = n_relays, shard_k, n_flows
+        self.B, self.max_overlap, self.mode = attack_budget, max_overlap, mode
+        self.reshuffle_cost, self.max_steps = reshuffle_cost, max_steps
+
+        self.action_space = spaces.MultiBinary(n_flows)
+        self.observation_space = spaces.Box(0.0, 1.0, (n_flows * 3,), np.float32)
+
+    def _new_shard(self, i):
+        """Return a set of k relay indices for flow i."""
+        if self.mode == "fixed":
+            # Pool is cut into N/k disjoint groups; move to a different group.
+            n_groups = self.N // self.k
+            current = min(self.shards[i]) // self.k if self.shards[i] else -1
+            g = self.np_random.choice([g for g in range(n_groups) if g != current])
+            return set(range(g * self.k, (g + 1) * self.k))
+
+        # Shuffle: random k-of-N, rejecting draws that overlap any other flow
+        # by more than max_overlap. Keep the least-overlapping draw as fallback.
+        others = [s for j, s in enumerate(self.shards) if j != i and s]
+        best, best_ov = None, self.k + 1
+        for _ in range(200):
+            cand = set(self.np_random.choice(self.N, self.k, replace=False).tolist())
+            ov = max((len(cand & s) for s in others), default=0)
+            if ov < best_ov:
+                best, best_ov = cand, ov
+            if ov <= self.max_overlap:
+                break
+        return best
+
+
+def _served(self, i):
+        """Flow i is served if at least one of its relays is usable.
+
+        A relay is usable if it is not flooded and both src and dst can reach
+        it through the un-flooded network. Routes are recomputed every step,
+        so topology changes and transit congestion are absorbed by rerouting;
+        loss comes from the attacker hitting relays in the flow's shard.
+        Returns (served, fraction of shard relays unusable).
+        """
+        src, dst = self.flows[i]
+        dead = 0
+        for r in self.shards[i]:
+            reach = self.reach.get(self.relays[r], {})
+            if src not in reach or dst not in reach:
+                dead += 1
+        return dead < self.k, dead / self.k
+
+    def _route_all(self):
+        # Route around flooded satellites: shortest paths on the residual graph
+        # from every un-flooded relay (graph is undirected, so one BFS per relay).
+        H = self.G.subgraph(n for n in self.G if n not in self.flooded)
+        self.reach = {r: nx.single_source_shortest_path(H, r)
+                      for r in self.relays if r in H}
+        res = [self._served(i) for i in range(self.n_flows)]
+        self.served = np.array([s for s, _ in res], dtype=np.float32)
+        self.dead_frac = np.array([d for _, d in res], dtype=np.float32)
+
+    def _obs(self):
+        age = np.minimum(self.age / 10.0, 1.0)
+        return np.stack([self.dead_frac, self.served, age], 1).astype(np.float32).ravel()
+
+
+def reset(self, seed=None, options=None):
+        super().reset(seed=seed)
+        self.t = 0
+        self.G = build_constellation(self.planes, self.S, self.t, capacity=1.0)
+        nodes = list(self.G.nodes)
+
+        # Shared relay pool and random flows.
+        pick = self.np_random.choice(len(nodes), self.N, replace=False)
+        self.relays = [nodes[j] for j in pick]
+        # Flow endpoints are non-relay satellites, so a flow is only hurt
+        # through its shard, never because its own access satellite is flooded.
+        access = [n for n in nodes if n not in self.relays]
+        self.flows = []
+        for _ in range(self.n_flows):
+            a, b = self.np_random.choice(len(access), 2, replace=False)
+            self.flows.append((access[a], access[b]))
+        self.victim = int(self.np_random.integers(self.n_flows))
+
+        # Initial assignment: fixed mode fills groups round-robin.
+        self.shards = [set() for _ in range(self.n_flows)]
+        for i in range(self.n_flows):
+            if self.mode == "fixed":
+                g = i % (self.N // self.k)
+                self.shards[i] = set(range(g * self.k, (g + 1) * self.k))
+            else:
+                self.shards[i] = self._new_shard(i)
+
+        self.age = np.zeros(self.n_flows)
+        self.known_shard = set(self.shards[self.victim])  # attacker's recon
+        self.flooded = set()
+        self._route_all()
+        return self._obs(), {}
+
+    def step(self, action):
+        self.t += 1
+        self.G = build_constellation(self.planes, self.S, self.t, capacity=1.0)
+
+        # 1) Defender moves first.
+        action = np.asarray(action, dtype=bool)
+        for i in np.flatnonzero(action):
+            self.shards[i] = self._new_shard(i)
+        self.age = np.where(action, 0, self.age + 1)
+
+        # 2) Attacker floods the victim's relays as it last saw them
+        #    (flooding every link into a relay = the relay is unusable).
+        targets = sorted(self.known_shard)
+        self.np_random.shuffle(targets)
+        self.flooded = {self.relays[r] for r in targets[: self.B]}
+
+        # 3) Route everyone, then the attacker updates its recon.
+        self._route_all()
+        self.known_shard = set(self.shards[self.victim])
+
+        others = np.arange(self.n_flows) != self.victim
+        info = {
+            "victim_served": float(self.served[self.victim]),
+            "blast_radius": float(1.0 - self.served[others].mean()),
+            "reshuffle_rate": float(action.mean()),
+        }
+        reward = float(self.served.mean()) - self.reshuffle_cost * action.mean()
+        truncated = self.t >= self.max_steps
+        return self._obs(), reward, False, truncated, info
+
+
+def evaluate(env, policy, episodes=10):
+    keys = ("victim_served", "blast_radius", "reshuffle_rate")
+    log = {k: [] for k in keys}
+    for ep in range(episodes):
+        obs, _ = env.reset(seed=ep)
+        done = False
+        while not done:
+            obs, r, term, trunc, info = env.step(policy(obs, env))
+            for k in keys:
+                log[k].append(info[k])
+            done = term or trunc
+    return {k: np.mean(v) for k, v in log.items()}
+
+
+if __name__ == "__main__":
+    from gymnasium.utils.env_checker import check_env
+
+    check_env(ShuffleShardEnv(), skip_render_check=True)
+
+    policies = {
+        "static":   lambda o, e: np.zeros(e.n_flows, int),
+        # Reshuffle any flow that saw an unreachable relay last step.
+        "reactive": lambda o, e: (o.reshape(-1, 3)[:, 0] > 0).astype(int),
+    }
+    print(f"{'mode':8s} {'policy':9s} {'victim served':>14s} {'blast radius':>13s} {'reshuffle':>10s}")
+    for mode in ("fixed", "shuffle"):
+        for name, pol in policies.items():
+            m = evaluate(ShuffleShardEnv(mode=mode), pol)
+            print(f"{mode:8s} {name:9s} {m['victim_served']:14.3f} "
+                  f"{m['blast_radius']:13.3f} {m['reshuffle_rate']:10.3f}")
