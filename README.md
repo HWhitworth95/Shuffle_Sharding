@@ -51,10 +51,3 @@ print(info)  # victim_served, blast_radius, reshuffle_rate
 Routes are recomputed around flooded satellites at every step, so a flow is affected only through the relays in its own shard.
 
 Under fixed sharding, the attack removes the victim's entire group (3 of 15 other flows). Shuffle sharding reduces collateral damage to zero for a static defender. The reactive heuristic over-reshuffles, since flows that share a single relay with the victim also observe a hit; learning to distinguish these cases is the intended task for an RL agent.
-
-## Assumptions and limitations of initial setup
-
-- Flooding a relay is modelled as removing it from the network (all incident links saturated).
-- Adversary reconnaissance lags by exactly one step.
-- Links are unweighted; propagation delay and capacity are not yet modelled.
-- Orbital geometry is abstract (slot indices rather than ephemerides).
