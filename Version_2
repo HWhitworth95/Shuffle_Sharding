@@ -46,7 +46,7 @@ class ShuffleShardEnv(gym.Env):
         return best
 
 
-def _served(self, i):
+    def _served(self, i):
         """Flow i is served if at least one of its relays is usable.
 
         A relay is usable if it is not flooded and both src and dst can reach
@@ -78,7 +78,7 @@ def _served(self, i):
         return np.stack([self.dead_frac, self.served, age], 1).astype(np.float32).ravel()
 
 
-def reset(self, seed=None, options=None):
+    def reset(self, seed=None, options=None):
         super().reset(seed=seed)
         self.t = 0
         self.G = build_constellation(self.planes, self.S, self.t, capacity=1.0)
